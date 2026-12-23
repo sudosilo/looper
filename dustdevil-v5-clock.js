@@ -1,4 +1,4 @@
-/* dustdevil-v4-clock.js
+/* dustdevil-v5-clock.js
    BLUE PHONE: copied from stompbox-lab-v2-clock.js so every app counts time the same way.
    Server clock for phones. Shared by every app that plays in time with other phones.
 

@@ -1,5 +1,6 @@
-/* dustdevil-v4-app.js
+/* dustdevil-v5-app.js
    BLUE PHONE: v4 engine. Dust Devil was called Looper up to v3.
+   BLUE PHONE: v5 songs with backup and restore, every loop as its own file, offline play, private room codes.
 
    A loop is a list of taps, not a recording of sound. Every tap keeps its sound, its spot in the loop and its pitch.
    So all eight loops play together, a tempo change never bends the pitch, long sounds ring past the end of the loop,
@@ -9,7 +10,7 @@
      solo   the phone's audio clock counts the bars
      band   the shared server clock counts the bars, the same way as in v2 and v3 */
 "use strict";
-const VERSION = "v4";
+const VERSION = "v5";
 const $ = id => document.getElementById(id);
 const mod = (a, b) => ((a % b) + b) % b;
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
@@ -17,19 +18,6 @@ const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls)
 const get = (k, d) => { try { const v = localStorage.getItem(k); return v == null ? d : v; } catch (e) { return d; } };
 const put = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
 const getJson = (k, d) => { try { return JSON.parse(get(k, "")) || d; } catch (e) { return d; } };
-
-/* ---------- brought over from the old address ---------- */
-(function () {
-  const m = /^#from-looper=(.+)$/.exec(location.hash);
-  if (!m) return;
-  try {
-    const o = JSON.parse(decodeURIComponent(m[1]));
-    if (Array.isArray(o.favs) && get("dustdevil-favs") === undefined) put("dustdevil-favs", JSON.stringify(o.favs.filter(x => SOUNDS.some(s => s.id === x))));
-    if (typeof o.room === "string" && !get("looper-room")) put("looper-room", o.room.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 24));
-    if (Number.isFinite(+o.trim) && get("dustdevil-trim") === undefined) put("dustdevil-trim", String(clamp(+o.trim, -300, 300)));
-  } catch (e) {}
-  history.replaceState(null, "", location.pathname + location.search);
-})();
 
 /* ---------- sounds ---------- */
 const RATE = 48000, MINE = 12;
@@ -75,26 +63,46 @@ favs = favs.filter(id => byId[id]);
 const filled = i => slots[i].layers.length > 0;
 const anyFilled = () => slots.some(s => s.layers.length);
 
-function saveNow() {
-  put("dustdevil-session", JSON.stringify({ v: 1, tempo: solo.tempo, set: set, sel: sel, mix: mix, slots: slots.map(s => ({ bars: s.bars, anchor: s.bars ? mod(s.anchor, s.bars) : 0,
-    layers: s.layers.map(l => ({ snap: l.snap, gain: l.gain, ev: l.ev.map(e => [e.s, +e.p.toFixed(6), e.n || 0]) })) })) }));
+/* ---------- saving ----------
+   The open song is written on every change. A quick copy sits in localStorage and the song itself in IndexedDB,
+   next to its own microphone pads. There is no save button to forget. */
+const newId = () => Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36);
+let songId = "", songName = "Song 1", songWhen = 0;
+function pack() {
+  return { v: 1, id: songId, name: songName, when: songWhen, tempo: solo.tempo, set: set, sel: sel, mix: mix, slots: slots.map(s => ({ bars: s.bars, anchor: s.bars ? mod(s.anchor, s.bars) : 0,
+    layers: s.layers.map(l => ({ snap: l.snap, gain: l.gain, ev: l.ev.map(e => [e.s, +e.p.toFixed(6), e.n || 0]) })) })) };
 }
-let saveTimer = null;
-function save() { clearTimeout(saveTimer); saveTimer = setTimeout(saveNow, 300); }
-(function load() {
-  const o = getJson("dustdevil-session", null);
-  if (!o || o.v !== 1) return;
-  if (o.tempo > 0) solo.tempo = clamp(+o.tempo, 40, 220);
+/* Reads a song into the app. Anything missing or broken in it falls back to a blank. */
+function unpack(o) {
+  o = o && typeof o === "object" ? o : {};
+  const num = (v, a, b, d) => Number.isFinite(+v) && v !== null ? clamp(+v, a, b) : d;
+  solo = { playing: true, tempo: num(o.tempo, 40, 220, 100), epoch: 0, barOffset: 0, pending: null };
+  set = Object.assign({}, DEFAULTS);
   Object.keys(DEFAULTS).forEach(k => { if (o.set && typeof o.set[k] === typeof DEFAULTS[k]) set[k] = o.set[k]; });
   if (!byId[set.note]) set.note = DEFAULTS.note;
-  if (o.sel >= 0 && o.sel < N) sel = o.sel | 0;
-  if (Array.isArray(o.mix)) mix = mix.map((m, i) => o.mix[i] ? { on: !!o.mix[i].on, vol: clamp(+o.mix[i].vol || 0, 0, 1) } : m);
-  if (Array.isArray(o.slots)) slots = slots.map((s, i) => {
-    const q = o.slots[i];
-    if (!q || !(q.bars > 0) || !Array.isArray(q.layers)) return s;
-    return { bars: q.bars, anchor: +q.anchor || 0, layers: q.layers.map(l => ({ snap: +l.snap || 0, gain: clamp(+l.gain, 0, 1), ev: l.ev.filter(e => byId[e[0]] && e[1] >= 0).map(e => ({ s: e[0], p: +e[1], n: +e[2] || 0 })) })) };
+  sel = num(o.sel, 0, N - 1, 0) | 0;
+  mix = Array.from({ length: N }, (_, i) => { const m = Array.isArray(o.mix) && o.mix[i]; return m ? { on: !!m.on, vol: num(m.vol, 0, 1, 0.8) } : { on: true, vol: 0.8 }; });
+  slots = Array.from({ length: N }, (_, i) => {
+    const q = Array.isArray(o.slots) && o.slots[i];
+    if (!q || !(q.bars > 0 && q.bars <= 512) || !Array.isArray(q.layers)) return blank();
+    const layers = q.layers.filter(l => l && Array.isArray(l.ev)).map(l => ({ snap: num(l.snap, 0, 64, 0), gain: num(l.gain, 0, 1, 1),
+      ev: l.ev.filter(e => Array.isArray(e) && byId[e[0]] && e[1] >= 0).map(e => ({ s: e[0], p: +e[1], n: num(e[2], -60, 60, 0) })) })).filter(l => l.ev.length);
+    return layers.length ? { bars: +q.bars, anchor: num(q.anchor, 0, 512, 0), layers: layers } : blank();
   });
-})();
+  songId = typeof o.id === "string" && o.id ? o.id : newId();
+  songName = typeof o.name === "string" && o.name.trim() ? o.name.trim().slice(0, 40) : "Song 1";
+  songWhen = num(o.when, 0, 9e15, 0);
+}
+let saveTimer = null;
+function saveNow() {
+  clearTimeout(saveTimer); saveTimer = null;
+  songWhen = Date.now();
+  const o = pack();
+  put("dustdevil-session", JSON.stringify(o));
+  return store("songs", "readwrite", s => s.put(JSON.parse(JSON.stringify(o)), o.id)).catch(() => {});
+}
+function save() { clearTimeout(saveTimer); saveTimer = setTimeout(saveNow, 300); }
+unpack(getJson("dustdevil-session", null));
 
 /* ---------- audio graph ---------- */
 let ctx = null, bus = null, padG, loopG, grooveG, clickG, slotG = [];
@@ -639,28 +647,39 @@ function paintNotes() {
 
 /* ---------- your own sounds ---------- */
 let sampling = null, stopSample = null;
-function store(mode, fn) {
+function store(name, mode, fn) {
   return new Promise((ok, no) => {
-    const q = indexedDB.open("dustdevil-samples", 1);
-    q.onupgradeneeded = () => q.result.createObjectStore("s");
+    const q = indexedDB.open("dustdevil-samples", 2);
+    q.onupgradeneeded = () => ["s", "songs"].forEach(n => { if (!q.result.objectStoreNames.contains(n)) q.result.createObjectStore(n); });
     q.onerror = () => no(q.error);
-    q.onsuccess = () => { const db = q.result, tx = db.transaction("s", mode), r = fn(tx.objectStore("s")); tx.oncomplete = () => { db.close(); ok(r && r.result); }; tx.onerror = () => { db.close(); no(tx.error); }; };
+    q.onsuccess = () => { const db = q.result, tx = db.transaction(name, mode), r = fn(tx.objectStore(name)); tx.oncomplete = () => { db.close(); ok(r && r.result); }; tx.onabort = tx.onerror = () => { db.close(); no(tx.error); }; };
   });
 }
+const padKey = (song, i) => song + "/mine" + i;
+/* The microphone pads of one song, as a list with a gap for every empty pad. */
+async function padsOf(song) {
+  const got = [];
+  await store("s", "readonly", s => { for (let i = 0; i < MINE; i++) { const q = s.get(padKey(song, i)); q.onsuccess = () => { got[i] = q.result && q.result.data ? q.result : null; }; } });
+  return got;
+}
+const writePads = (song, list) => store("s", "readwrite", s => { list.forEach((r, i) => { if (r) s.put(r, padKey(song, i)); }); });
 function keepSample(id, data, rate) {
   const b = shop.createBuffer(1, data.length, rate); b.copyToChannel(data, 0);
   bufs[id] = b; envs[id] = envelope(b);
 }
 async function loadMine() {
-  for (let i = 0; i < MINE; i++) {
-    try { const r = await store("readonly", s => s.get("mine" + i)); if (r && r.data) keepSample("mine" + i, r.data, r.rate); } catch (e) { return; }
-  }
-  if (cat === "mine") buildPads();
+  const song = songId;
+  let got = [];
+  try { got = await padsOf(song); } catch (e) {}
+  if (song !== songId) return;
+  for (let i = 0; i < MINE; i++) { const id = "mine" + i; if (got[i]) keepSample(id, got[i].data, got[i].rate); else { delete bufs[id]; delete envs[id]; } }
+  if (cat === "mine" || cat === "fav") buildPads();
   for (let i = 0; i < N; i++) drawCard(i);
 }
 async function sample(id) {
   if (sampling) { if (sampling === id && stopSample) stopSample(); return; }
   if (!navigator.mediaDevices || !window.MediaRecorder) { say("This browser gives pages no microphone."); return; }
+  const song = songId;
   audio(); sampling = id; buildPads(); say("Opening the microphone");
   let stream = null;
   try {
@@ -684,9 +703,9 @@ async function sample(id) {
     a = Math.max(0, a - Math.floor(got.sampleRate * 0.004));
     const out = d.slice(a, z + 1), f = Math.min(out.length >> 1, Math.floor(got.sampleRate * 0.008));
     for (let i = 0; i < out.length; i++) out[i] *= 0.9 / top * Math.min(1, (i + 1) / 32, (out.length - i) / Math.max(1, f));
-    keepSample(id, out, got.sampleRate);
+    if (song === songId) keepSample(id, out, got.sampleRate);
     say(byId[id].name + " is on the pad");
-    store("readwrite", s => s.put({ data: out, rate: got.sampleRate }, id)).catch(() => say("Saved for now, this browser blocks storage"));
+    store("s", "readwrite", s => s.put({ data: out, rate: got.sampleRate }, song + "/" + id)).catch(() => say("Saved for now, this browser blocks storage"));
   } catch (e) {
     say(e && e.message === "silent" ? "Heard nothing. Tap the pad and try louder." : e && e.name === "NotAllowedError" ? "The microphone is blocked for this page" : "The microphone did not open");
   }
@@ -694,15 +713,16 @@ async function sample(id) {
   sampling = null; stopSample = null;
   if (cat === "mine") buildPads();
 }
-function eraseMine(id) { delete bufs[id]; delete envs[id]; store("readwrite", s => s.delete(id)).catch(() => {}); buildPads(); for (let i = 0; i < N; i++) drawCard(i); }
+function eraseMine(id) { delete bufs[id]; delete envs[id]; store("s", "readwrite", s => s.delete(songId + "/" + id)).catch(() => {}); buildPads(); for (let i = 0; i < N; i++) drawCard(i); }
 
 /* ---------- export ---------- */
 function stamp() { const d = new Date(), p = n => String(n).padStart(2, "0"); return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + "-" + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()); }
 /* Renders loops to a WAV that repeats without a seam: it plays a run up first, so echoes and long tails already ring at the start. */
-async function render(which, withGroove) {
+async function render(which, withGroove, span) {
   const list = which.filter(filled), gcd = (a, b) => b > 1e-9 ? gcd(b, a % b) : a;
   let B = withGroove ? grooveBars : 0;
   list.forEach(i => { const b = slots[i].bars; B = B ? Math.min(64, B * b / gcd(B, b)) : b; });
+  if (span) B = span;
   if (!B) return null;
   const tempo = tempoNow(), sec = 240 / tempo, run = Math.ceil(4 / sec / B) * B, from = (list.length ? lead() : 0) - run;
   const OC = window.OfflineAudioContext || window.webkitOfflineAudioContext, rate = 44100;
@@ -715,7 +735,7 @@ async function render(which, withGroove) {
   });
   if (withGroove) { const keep = startPos; startPos = -Infinity; const g = c.createGain(); g.gain.value = set.grooveVol; g.connect(loop); grooveHits(c, g, from, from + run + B, at, false, {}); startPos = keep; }
   const out = await c.startRendering(), a = Math.round(run * sec * rate), n = Math.round(B * sec * rate);
-  return { l: out.getChannelData(0).subarray(a, a + n), r: out.getChannelData(1).subarray(a, a + n), rate: rate };
+  return { l: out.getChannelData(0).subarray(a, a + n), r: out.getChannelData(1).subarray(a, a + n), rate: rate, bars: B };
 }
 function wav(x) {
   const n = x.l.length, b = new ArrayBuffer(44 + n * 4), v = new DataView(b), w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
@@ -723,6 +743,47 @@ function wav(x) {
   v.setUint32(24, x.rate, true); v.setUint32(28, x.rate * 4, true); v.setUint16(32, 4, true); v.setUint16(34, 16, true); w(36, "data"); v.setUint32(40, n * 4, true);
   for (let i = 0, o = 44; i < n; i++, o += 4) { v.setInt16(o, clamp(x.l[i], -1, 1) * 32767, true); v.setInt16(o + 2, clamp(x.r[i], -1, 1) * 32767, true); }
   return b;
+}
+/* Packs files into one zip with no squeezing, since sound barely shrinks. */
+const CRC = Array.from({ length: 256 }, (_, n) => { for (let k = 0; k < 8; k++) n = n & 1 ? 0xEDB88320 ^ (n >>> 1) : n >>> 1; return n >>> 0; });
+function zip(files) {
+  const parts = [], index = []; let at = 0;
+  const d = new Date(), time = d.getHours() << 11 | d.getMinutes() << 5 | d.getSeconds() >> 1, day = d.getFullYear() - 1980 << 9 | d.getMonth() + 1 << 5 | d.getDate();
+  files.forEach(f => {
+    const name = new TextEncoder().encode(f.name), data = new Uint8Array(f.data); let c = 0xFFFFFFFF;
+    for (let i = 0; i < data.length; i++) c = CRC[(c ^ data[i]) & 255] ^ (c >>> 8);
+    c = (c ^ 0xFFFFFFFF) >>> 0;
+    const head = (size, central) => {
+      const v = new DataView(new ArrayBuffer(size)); let o = 0; const two = x => { v.setUint16(o, x, true); o += 2; }, four = x => { v.setUint32(o, x, true); o += 4; };
+      four(central ? 0x02014b50 : 0x04034b50); if (central) two(20); two(20); two(0x0800); two(0); two(time); two(day); four(c); four(data.length); four(data.length); two(name.length); two(0);
+      if (central) { two(0); two(0); two(0); four(0); four(at); }
+      return v.buffer;
+    };
+    index.push(head(46, true), name); parts.push(head(30, false), name, data); at += 30 + name.length + data.length;
+  });
+  const size = index.reduce((n, x) => n + x.byteLength, 0), v = new DataView(new ArrayBuffer(22));
+  v.setUint32(0, 0x06054b50, true); v.setUint16(8, files.length, true); v.setUint16(10, files.length, true); v.setUint32(12, size, true); v.setUint32(16, at, true);
+  return new Blob(parts.concat(index, v.buffer), { type: "application/zip" });
+}
+function handOver(blob, name) {
+  const a = document.createElement("a"), url = URL.createObjectURL(blob);
+  a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+const fileName = tail => "dustdevil-" + VERSION + "-" + (songName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "song") + "-" + tail;
+/* Every loop as its own file, all the same length and all starting together, so they line up in any music program. */
+async function exportParts() {
+  if (saving || rec || (!anyFilled() && !groove)) return;
+  saving = true; paint();
+  try {
+    const list = slots.map((s, i) => s.layers.length ? i : -1).filter(i => i >= 0), files = [], gcd = (a, b) => b > 1e-9 ? gcd(b, a % b) : a, mark = stamp();
+    let B = groove ? grooveBars : 0;
+    list.forEach(i => { const b = slots[i].bars; B = B ? Math.min(64, B * b / gcd(B, b)) : b; });
+    for (const i of list) { say("Saving loop " + (i + 1), 60000); files.push({ name: fileName("loop" + (i + 1) + ".wav"), data: wav(await render([i], false, B)) }); }
+    if (groove) { say("Saving the groove", 60000); files.push({ name: fileName("groove.wav"), data: wav(await render([], true, B)) }); }
+    handOver(zip(files), fileName("parts-" + mark + ".zip"));
+    say("Saved " + files.length + (files.length === 1 ? " part" : " parts") + " in one zip");
+  } catch (e) { say("Those are too long for this phone to save"); }
+  saving = false; paint();
 }
 let saving = false;
 async function exportWav(mixdown) {
@@ -732,18 +793,129 @@ async function exportWav(mixdown) {
     const x = mixdown ? await render(mix.map((m, i) => m.on ? i : -1).filter(i => i >= 0), !!groove) : await render([sel], false);
     if (!x) say("Nothing to save yet");
     else {
-      const a = document.createElement("a"), url = URL.createObjectURL(new Blob([wav(x)], { type: "audio/wav" }));
-      a.href = url; a.download = "dustdevil-" + VERSION + "-" + (mixdown ? "mix" : "loop" + (sel + 1)) + "-" + stamp() + ".wav";
-      document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 20000);
+      handOver(new Blob([wav(x)], { type: "audio/wav" }), fileName((mixdown ? "mix" : "loop" + (sel + 1)) + "-" + stamp() + ".wav"));
       say("Saved " + (x.l.length / x.rate).toFixed(1) + " seconds");
     }
   } catch (e) { say("That one is too long for this phone to save"); }
   saving = false; paint();
 }
 
+/* ---------- songs ---------- */
+let busy = false;   // one song change at a time
+const allSongs = () => store("songs", "readonly", s => s.getAll()).then(l => (l || []).filter(o => o && o.id).sort((a, b) => b.when - a.when)).catch(() => []);
+async function freshName(base) {
+  const used = new Set((await allSongs()).map(o => o.name)); used.add(songName);
+  if (base !== "Song" && !used.has(base)) return base;
+  let n = base === "Song" ? 1 : 2; while (used.has(base + " " + n)) n++;
+  return base + " " + n;
+}
+/* Shows a song that was just read in. */
+function arrive() {
+  hist = []; fut = []; cursor = null; onBand = false;
+  $("songName").value = songName; $("songTag").textContent = songName;
+  paintControls(); levels(); if (cat === "mine" || cat === "fav") buildPads();
+  for (let i = 0; i < N; i++) drawCard(i);
+  paint();
+}
+/* Leaves the open song and moves to another. The open one is written first, so nothing is lost on the way. */
+async function moveTo(make) {
+  if (rec || busy || sampling || saving) { say("Finish the take first"); return false; }
+  busy = true;
+  try {
+    halt(); await saveNow();
+    const o = await make();
+    if (!o) return false;
+    unpack(o); arrive(); await saveNow(); await loadMine();
+    return true;
+  } catch (e) { say("That song did not open"); return false; }
+  finally { busy = false; listSongs(); }
+}
+const openSong = id => id === songId ? menu(false) : moveTo(() => store("songs", "readonly", s => s.get(id))).then(ok => { if (ok) say(songName + " is open"); });
+/* A new song starts empty but brings your microphone pads and your take settings along. */
+function newSong(base, copy) {
+  return moveTo(async () => {
+    const o = copy ? pack() : { set: { grid: set.grid, countIn: set.countIn, click: set.click, snap: set.snap, len: set.len, volume: set.volume } }, pads = await padsOf(songId).catch(() => []);
+    o.name = await freshName(base); o.id = newId();
+    await writePads(o.id, pads).catch(() => {});
+    return o;
+  });
+}
+async function dropSong() {
+  if (rec || busy || sampling || saving) return;
+  busy = true; halt(); clearTimeout(saveTimer);
+  const gone = songId, name = songName;
+  try {
+    await store("songs", "readwrite", s => s.delete(gone));
+    await store("s", "readwrite", s => { for (let i = 0; i < MINE; i++) s.delete(padKey(gone, i)); });
+  } catch (e) {}
+  const next = (await allSongs())[0];
+  unpack(next || {}); arrive(); await saveNow(); await loadMine();
+  busy = false; listSongs(); say(name + " is deleted");
+}
+async function listSongs() {
+  const l = await allSongs(), box = $("songs");
+  box.textContent = "";
+  l.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true })).forEach(o => {
+    const b = el("button", "song"), n = (o.slots || []).filter(s => s.layers && s.layers.length).length;
+    b.append(el("span", "", o.name), el("small", "", n + (n === 1 ? " loop" : " loops") + ", " + new Date(o.when).toLocaleDateString()));
+    b.setAttribute("aria-pressed", o.id === songId);
+    b.addEventListener("click", () => openSong(o.id)); box.appendChild(b);
+  });
+}
+/* Backup: every song and its microphone pads in one file. Restore adds the songs next to the ones already here. */
+function toText(f) { const n = new Int16Array(f.length); for (let i = 0; i < f.length; i++) n[i] = clamp(f[i], -1, 1) * 32767; const b = new Uint8Array(n.buffer); let t = ""; for (let i = 0; i < b.length; i += 8190) t += btoa(String.fromCharCode.apply(null, b.subarray(i, i + 8190))); return t; }
+function fromText(t) { const b = Uint8Array.from(atob(t), c => c.charCodeAt(0)), n = new Int16Array(b.buffer, 0, b.length >> 1), f = new Float32Array(n.length); for (let i = 0; i < n.length; i++) f[i] = n[i] / 32767; return f; }
+async function backUp() {
+  if (busy) return;
+  busy = true; say("Backing up", 60000);
+  try {
+    await saveNow();
+    const l = await allSongs(), out = [];
+    for (const o of l) out.push({ song: o, pads: (await padsOf(o.id)).map(p => p && { rate: p.rate, data: toText(p.data) }) });
+    handOver(new Blob([JSON.stringify({ app: "dustdevil", v: 1, songs: out })], { type: "application/json" }), "dustdevil-" + VERSION + "-backup-" + stamp() + ".json");
+    say("Backed up " + l.length + (l.length === 1 ? " song" : " songs"));
+  } catch (e) { say("The backup did not save"); }
+  busy = false;
+}
+async function restore(file) {
+  if (!file || busy) return;
+  busy = true; say("Reading the backup", 60000);
+  let n = 0;
+  try {
+    const o = JSON.parse(await file.text());
+    if (o.app !== "dustdevil" || !Array.isArray(o.songs)) throw 0;
+    for (const q of o.songs) {
+      if (!q || !q.song || !Array.isArray(q.song.slots)) continue;
+      const id = newId() + n, name = await freshName(String(q.song.name || "Song").trim().slice(0, 36) || "Song");
+      const pads = (Array.isArray(q.pads) ? q.pads : []).slice(0, MINE).map(p => p && typeof p.data === "string" && p.data.length < 4e6 && p.rate >= 8000 && p.rate <= 192000 ? { rate: +p.rate, data: fromText(p.data) } : null);
+      await writePads(id, pads);
+      await store("songs", "readwrite", s => s.put(Object.assign({}, q.song, { id: id, name: name, when: +q.song.when || Date.now() }), id));
+      n++;
+    }
+    say(n ? "Brought back " + n + (n === 1 ? " song" : " songs") : "No songs in that file");
+  } catch (e) { say(n ? "Brought back " + n + ", then the file broke off" : "That is not a Dust Devil backup"); }
+  busy = false; listSongs();
+}
+/* First start of v5: gives the loops from v4 a song of their own, moves their microphone pads in,
+   and picks up the stored song when it is newer than the quick copy. */
+async function settleIn() {
+  try {
+    const old = [];
+    await store("s", "readwrite", s => { for (let i = 0; i < MINE; i++) { const q = s.get("mine" + i); q.onsuccess = () => { if (q.result) { old.push(i); s.put(q.result, padKey(songId, i)); s.delete("mine" + i); } }; } });
+    const l = await allSongs(), here = l.find(o => o.id === songId);
+    const newer = here ? here.when > songWhen && here : !songWhen && !anyFilled() && !old.length && l[0];
+    if (newer && !running && !rec) { unpack(newer); arrive(); }
+  } catch (e) {}
+  await saveNow(); await loadMine(); listSongs();
+}
+
 /* ---------- demo ---------- */
-function demo() {
-  if (rec) return;
+/* The demo opens as a song of its own when the open song already has loops in it. */
+async function demo() {
+  if (rec || busy) return;
+  audio();
+  if (anyFilled() && !(await newSong("Demo"))) return;
+  if (songName !== "Demo" && !songName.startsWith("Demo ")) rename(await freshName("Demo"));
   const line = (id, text, per) => { const ev = []; text.trim().split(/\s+/).forEach((w, i) => { if (w !== ".") w.split(",").forEach(x => ev.push({ s: id, p: i / per, n: x === "x" ? 0 : +x })); }); return ev; };
   const L = (bars, ...evs) => ({ bars: bars, anchor: 0, layers: evs.map(ev => ({ snap: 0, gain: 1, ev: ev })) });
   remember();
@@ -762,6 +934,13 @@ function demo() {
   if (running) halt();
   setTempo(92); settle(); paintControls();
   start(0); menu(false);
+}
+
+function rename(name) {
+  name = name.trim().slice(0, 40);
+  if (name) songName = name;
+  $("songName").value = songName; $("songTag").textContent = songName;
+  saveNow().then(listSongs);
 }
 
 /* ---------- band ----------
@@ -832,7 +1011,7 @@ function paint() {
   const state = (id, on, off) => { $(id).setAttribute("aria-pressed", !!on); $(id).disabled = !!off; };
   state("bRec", r, d); state("bDub", d, r || (!has && !d)); state("bPlay", running && !rec, !!rec); state("bStop", false, !running && !rec);
   $("bUndo").disabled = !!rec || !hist.length; $("bRedo").disabled = !!rec || !fut.length; $("bClear").disabled = !!rec || !has;
-  $("bSave").disabled = !!rec || saving || !has; $("bMix").disabled = !!rec || saving || (!groove && !slots.some((s, i) => s.layers.length && mix[i].on));
+  $("bParts").disabled = !!rec || saving || (!groove && !anyFilled()); $("bSave").disabled = !!rec || saving || !has; $("bMix").disabled = !!rec || saving || (!groove && !slots.some((s, i) => s.layers.length && mix[i].on));
   $("tempo").textContent = Math.round(tempoNow());
   document.querySelectorAll("#mode button").forEach(b => b.setAttribute("aria-pressed", (b.dataset.g === "1") === set.grid));
   for (let i = 0; i < N; i++) {
@@ -1001,7 +1180,7 @@ function theme(t) {
   $("bRec").addEventListener("click", pressRecord); $("bDub").addEventListener("click", pressDub);
   $("bPlay").addEventListener("click", pressPlay); $("bStop").addEventListener("click", pressStop);
   $("bUndo").addEventListener("click", () => travel(hist, fut)); $("bRedo").addEventListener("click", () => travel(fut, hist));
-  $("bClear").addEventListener("click", pressClear); $("bSave").addEventListener("click", () => exportWav(false)); $("bMix").addEventListener("click", () => exportWav(true));
+  $("bClear").addEventListener("click", pressClear); $("bSave").addEventListener("click", () => exportWav(false)); $("bMix").addEventListener("click", () => exportWav(true)); $("bParts").addEventListener("click", exportParts);
   $("tDn").addEventListener("click", () => setTempo(Math.round(tempoNow()) - 1)); $("tUp").addEventListener("click", () => setTempo(Math.round(tempoNow()) + 1)); $("tTap").addEventListener("click", tapTempo);
   document.querySelectorAll("#mode button").forEach(b => b.addEventListener("click", () => { if (rec) return; set.grid = b.dataset.g === "1"; save(); paint(); say(set.grid ? "Count in, click, taps snap to the beat" : "Your first loop sets the tempo"); }));
   document.querySelectorAll("#tabs button").forEach(b => b.addEventListener("click", () => show(b.dataset.t)));
@@ -1018,6 +1197,19 @@ function theme(t) {
   $("trimDn").addEventListener("click", () => setTrim(-5)); $("trimUp").addEventListener("click", () => setTrim(5));
   $("bDemo").addEventListener("click", demo);
   $("bWipe").addEventListener("click", () => { if (rec || !anyFilled()) return; remember(); slots = slots.map(blank); settle(); say("Every loop cleared. UNDO brings them back."); });
+  $("songTag").textContent = songName; $("songName").value = songName;
+  $("songName").addEventListener("change", e => rename(e.target.value));
+  $("songName").addEventListener("keydown", e => { if (e.key === "Enter") e.target.blur(); });
+  $("bNew").addEventListener("click", () => newSong("Song").then(ok => ok && say(songName + " is ready")));
+  $("bCopy").addEventListener("click", () => newSong(songName.slice(0, 32) + " copy", true).then(ok => ok && say("Now on " + songName)));
+  const drop = $("bDrop"); let sure = null;
+  drop.addEventListener("click", () => { if (sure) { clearTimeout(sure); sure = null; drop.textContent = "DELETE"; dropSong(); } else { drop.textContent = "SURE?"; sure = setTimeout(() => { sure = null; drop.textContent = "DELETE"; }, 2500); } });
+  $("bBackup").addEventListener("click", backUp);
+  $("bRestore").addEventListener("click", () => $("fRestore").click());
+  $("fRestore").addEventListener("change", e => { restore(e.target.files[0]); e.target.value = ""; });
+  $("songTag").parentNode.addEventListener("click", () => { menu(true); document.querySelectorAll("#menu details").forEach(d => { d.open = d.id === "mSongs"; }); });
+  /* Ten letters and digits, none that look alike. Nobody lands in this room by guessing. */
+  $("roomMake").addEventListener("click", () => { const from = "abcdefghjkmnpqrstuvwxyz23456789", r = crypto.getRandomValues(new Uint8Array(10)); roomEl.value = bandSync.setRoom(Array.from(r, x => from[x % from.length]).join("")); });
   if (!BAND_URL) $("mBand").hidden = true;
   const roomEl = $("room"); roomEl.value = bandSync.room;
   roomEl.addEventListener("change", () => { roomEl.value = bandSync.setRoom(roomEl.value); });
@@ -1046,7 +1238,8 @@ function theme(t) {
   setInterval(tick, 25); setInterval(bandBeat, 10000); setInterval(paintBand, 1000);
   requestAnimationFrame(frame);
   if (BAND_URL) bandSync.connect();
-  loadMine();
+  settleIn();
+  if ("serviceWorker" in navigator && /^http/.test(location.protocol)) navigator.serviceWorker.register("dustdevil-v5-sw.js").catch(() => {});
   /* The bank is worked out a sound at a time after the page is up, so the first tap has nothing to wait for. */
   const queue = SOUNDS.map(s => s.id);
   (function next() {

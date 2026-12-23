@@ -1,4 +1,4 @@
-/* dustdevil-v4-sync.js
+/* dustdevil-v5-sync.js
    BLUE PHONE: copied from stompbox-lab-v3-sync.js so every app speaks to the same server.
    Board sync client. Shared by every app that syncs a board between phones.
    The app supplies exportState, loadState and applyChange. This file owns the

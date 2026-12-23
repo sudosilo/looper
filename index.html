@@ -6,22 +6,13 @@
 <title>Dust Devil</title>
 <meta name="description" content="Tap out loops, stack eight of them, and play along with other phones.">
 <!--
-  BLUE PHONE: Dust Devil v4. Called Looper up to v3.
+  BLUE PHONE: Dust Devil v5. Called Looper up to v3.
     v2 band sync, v3 band grooves.
     v4 new name, light theme with a dark switch, eight loops at once, tempo and grid, notes in key, microphone pads,
     more sounds and grooves, mixer, effects, undo and redo for everything, loops saved on the phone, mix export.
+    v5 songs with backup and restore, every loop as its own file, offline play, private room codes.
 -->
 <script>
-/* BLUE PHONE: the old address sends people here once the new address answers, and brings their stars and room code along. */
-if (/\.vercel\.app$/.test(location.hostname)) (function () {
-  var home = "https://sudosilo.github.io/2026-04-20-blue-dustdevil/";
-  fetch(home, { method: "HEAD", cache: "no-store" }).then(function (r) {
-    if (!r.ok) return;
-    var o = {};
-    try { o = { favs: JSON.parse(localStorage.getItem("looper_favs") || "[]"), room: localStorage.getItem("looper-room") || "", trim: +localStorage.getItem("looper-band-trim") || 0 }; } catch (e) {}
-    location.replace(home + "#from-looper=" + encodeURIComponent(JSON.stringify(o)));
-  }).catch(function () {});
-})();
 try { if (localStorage.getItem("dustdevil-theme") === "dark") document.documentElement.dataset.theme = "dark"; } catch (e) {}
 </script>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%23fff' stroke='%230b0d12' stroke-width='3'/%3E%3Ccircle cx='16' cy='16' r='8' fill='none' stroke='%231463e6' stroke-width='3'/%3E%3Ccircle cx='16' cy='16' r='3' fill='%230b0d12'/%3E%3C/svg%3E">
@@ -45,8 +36,10 @@ body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.35 var(--body)}
 #app :focus-visible{outline:3px solid var(--blue);outline-offset:2px}
 #app select{background:var(--panel);border:2px solid var(--line);border-radius:7px;height:38px;padding:0 6px;width:100%}
 
-#bar{position:sticky;top:0;z-index:20;background:var(--bg);display:grid;grid-template-columns:44px 1fr auto;gap:10px;align-items:center;padding:calc(6px + env(safe-area-inset-top)) 0 6px}
-h1{font:400 21px/1 var(--loud);margin:0;white-space:nowrap}
+#bar{position:sticky;top:0;z-index:20;background:var(--bg);display:grid;grid-template-columns:44px minmax(0,1fr) auto;gap:10px;align-items:center;padding:calc(6px + env(safe-area-inset-top)) 0 6px}
+h1{font:400 20px/1 var(--loud);margin:0;white-space:nowrap}
+#app #title{border:0;background:none;padding:0;min-height:40px;min-width:0;display:grid;gap:4px;align-content:center;justify-items:start;text-align:left}
+#songTag{display:block;max-width:100%;font-size:13px;line-height:1;color:var(--soft);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding-bottom:2px}
 #app #bMenu{width:44px;height:40px;padding:0;display:grid;place-content:center;gap:5px}
 #bMenu i{display:block;width:20px;height:3px;background:currentColor;transition:transform .15s,opacity .15s}
 #bMenu.open i:nth-child(1){transform:translateY(8px) rotate(45deg)}#bMenu.open i:nth-child(2){opacity:0}#bMenu.open i:nth-child(3){transform:translateY(-8px) rotate(-45deg)}
@@ -144,8 +137,13 @@ h1{font:400 21px/1 var(--loud);margin:0;white-space:nowrap}
 #menu .in{display:grid;gap:8px;padding-bottom:16px}
 #menu h2{font:700 13px/1 var(--body);margin:6px 0 0}
 #menu p{margin:0;font-size:14px;color:var(--soft)}
-#app #room{width:100%;height:42px;border:2px solid var(--line);border-radius:7px;background:var(--bg);padding:0 10px;font-size:16px;user-select:text;-webkit-user-select:text}
+#app #room,#app #songName{width:100%;height:42px;border:2px solid var(--line);border-radius:7px;background:var(--bg);padding:0 10px;font-size:16px;user-select:text;-webkit-user-select:text}
 #menu .trim{display:grid;grid-template-columns:44px 1fr 44px;gap:6px;align-items:center;text-align:center;font-variant-numeric:tabular-nums}
+#app .song{display:grid;gap:4px;justify-items:start;text-align:left;padding:8px 10px;width:100%;min-width:0}
+.song span{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.2}
+.song small{font-weight:400;font-size:12px}
+#songs{display:grid;gap:6px;align-content:start;height:236px;overflow-y:auto;overscroll-behavior:contain;border-top:2px solid var(--faint);padding-top:8px}
+#edit{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
 @media (min-width:900px){#app{max-width:980px;grid-template-columns:minmax(0,1fr) minmax(0,1.15fr);column-gap:26px;align-items:start;align-content:start}
   #bar{grid-column:1/-1}#hero,#drive,#cards,#edit{grid-column:1}#tabs{grid-column:2;grid-row:2;align-self:start}#deck{grid-column:2;grid-row:2/7;margin-top:46px}#ring{max-width:none}
   .grid{grid-auto-rows:84px}#faders{height:298px}#fx{grid-auto-rows:50px}}
@@ -157,13 +155,23 @@ h1{font:400 21px/1 var(--loud);margin:0;white-space:nowrap}
 <div id="app">
   <header id="bar">
     <button id="bMenu" aria-label="Menu" aria-expanded="false" aria-controls="menu"><i></i><i></i><i></i></button>
-    <h1>Dust Devil</h1>
+    <button id="title" aria-label="Songs"><h1>Dust Devil</h1><span id="songTag"></span></button>
     <button id="roomChip" title="Band room">SOLO</button>
   </header>
 
   <nav id="menu" aria-label="Menu">
-    <details name="m" id="mBand" open><summary>Band</summary><div class="in">
+    <details name="m" id="mSongs" open><summary>Songs</summary><div class="in">
+      <input id="songName" maxlength="40" autocomplete="off" spellcheck="false" aria-label="Song name">
+      <div class="row"><button id="bNew">NEW</button><button id="bCopy">COPY</button><button id="bDrop">DELETE</button></div>
+      <div class="row"><button id="bBackup">BACK UP</button><button id="bRestore">RESTORE</button></div>
+      <input type="file" id="fRestore" accept=".json,application/json" hidden>
+      <div class="row"><button id="bDemo">DEMO</button><button id="bWipe">CLEAR LOOPS</button></div>
+      <p>Songs save themselves on this phone. BACK UP puts them all in one file.</p>
+      <div id="songs"></div>
+    </div></details>
+    <details name="m" id="mBand"><summary>Band</summary><div class="in">
       <input id="room" maxlength="24" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="room code" aria-label="Room code">
+      <button id="roomMake">MAKE A PRIVATE CODE</button>
       <button id="bandPlay">PLAY</button>
       <p id="bandStatus"></p>
       <h2>Timing</h2>
@@ -177,13 +185,14 @@ h1{font:400 21px/1 var(--loud);margin:0;white-space:nowrap}
       <h2>Click</h2><div class="row" id="cClick"><button data-v="1">ON</button><button data-v="0">OFF</button></div>
     </div></details>
     <details name="m"><summary>Look</summary><div class="in"><div class="row" id="cTheme"><button data-v="light">LIGHT</button><button data-v="dark">DARK</button></div></div></details>
-    <details name="m"><summary>Loops</summary><div class="in"><button id="bDemo">PLAY THE DEMO</button><button id="bWipe">CLEAR EVERY LOOP</button><p>UNDO reverses both. Loops stay on this phone when you close the page.</p></div></details>
     <details name="m"><summary>How it works</summary><div class="in">
       <p>Pick a loop, hit RECORD, tap pads, hit STOP. Pick another loop and stack it.</p>
       <p>DUB adds to the loop you picked.</p>
       <p>FREE: your first loop sets the tempo. GRID: you play to a count.</p>
       <p>NOTES plays the last pad you hit, in key.</p>
-      <p>MINE pads record your microphone.</p>
+      <p>MINE pads record your microphone. Each song has its own.</p>
+      <p>SAVE PARTS gives you every loop as its own sound file.</p>
+      <p>After the first visit it opens with no internet.</p>
       <p>Keyboard: 1 to F are the pads, space plays and stops, shift R records, shift D dubs, Z and X undo and redo.</p>
     </div></details>
   </nav>
@@ -223,14 +232,14 @@ h1{font:400 21px/1 var(--loud);margin:0;white-space:nowrap}
     <div class="panel" data-p="fx"><div id="fx" style="display:grid"></div><button id="fxReset">RESET</button></div>
   </div>
 
-  <div class="row" id="edit"><button id="bUndo">UNDO</button><button id="bRedo">REDO</button><button id="bClear">CLEAR</button><button id="bSave">SAVE</button><button id="bMix">SAVE MIX</button></div>
+  <div id="edit"><button id="bUndo">UNDO</button><button id="bRedo">REDO</button><button id="bClear">CLEAR</button><button id="bSave">SAVE LOOP</button><button id="bMix">SAVE MIX</button><button id="bParts">SAVE PARTS</button></div>
 </div>
 
-<script src="dustdevil-v4-config.js"></script>
-<script src="dustdevil-v4-sync.js"></script>
-<script src="dustdevil-v4-clock.js"></script>
-<script src="dustdevil-v4-sounds.js"></script>
-<script src="dustdevil-v4-app.js"></script>
+<script src="dustdevil-v5-config.js"></script>
+<script src="dustdevil-v5-sync.js"></script>
+<script src="dustdevil-v5-clock.js"></script>
+<script src="dustdevil-v5-sounds.js"></script>
+<script src="dustdevil-v5-app.js"></script>
 <script src="https://2026-10-30-orange-scores.vercel.app/mtg-footer-v1.js" defer></script>
 </body>
 </html>

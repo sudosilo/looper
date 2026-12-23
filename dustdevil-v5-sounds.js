@@ -1,4 +1,4 @@
-/* dustdevil-v4-sounds.js
+/* dustdevil-v5-sounds.js
    BLUE PHONE: the whole sound bank. Every sound is worked out in code, there are no sound files.
    The first bank is the original Looper bank, untouched. The second bank is new in v4.
    root is the MIDI note a sound is tuned to, so Notes mode can play it in key. */
